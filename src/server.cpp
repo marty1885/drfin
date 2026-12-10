@@ -17,6 +17,7 @@
 
 #include <optional>
 #include <charconv>
+#include <expected>
 #include <stdexcept>
 #include <atomic>
 #include <mutex>
@@ -60,22 +61,26 @@ struct CHeader
     std::size_t contentSize;
 };
 
-std::optional<CHeader> parseCHeader(const std::string &line)
+std::expected<CHeader, const char *> parseCHeader(const std::string &line)
 {
     constexpr std::string_view scheme{"misfin://"};
     if (!line.starts_with(scheme) || line.find('\r') != std::string::npos)
-        return std::nullopt;
+        return std::unexpected("bad Misfin(C) request");
     const auto tab = line.find('\t', scheme.size());
     if (tab == std::string::npos || tab == scheme.size() || line.find('\t', tab + 1) != std::string::npos)
-        return std::nullopt;
+        return std::unexpected("bad Misfin(C) request");
     const std::string recipient = line.substr(scheme.size(), tab - scheme.size());
-    if (!parseMisfinRecipient(recipient)) return std::nullopt;
+    if (!parseMisfinRecipient(recipient))
+        return std::unexpected("bad Misfin(C) recipient");
     std::size_t contentSize{};
     const auto length = std::string_view{line}.substr(tab + 1);
     const auto [end, error] = std::from_chars(length.data(), length.data() + length.size(), contentSize);
-    if (error != std::errc{} || end != length.data() + length.size() || contentSize == 0 ||
-        contentSize > kMaxMisfinCContentSize)
-        return std::nullopt;
+    if (end != length.data() + length.size() || error == std::errc::invalid_argument)
+        return std::unexpected("invalid Misfin(C) payload length");
+    if (error == std::errc::result_out_of_range || contentSize > kMaxMisfinCContentSize)
+        return std::unexpected("Misfin(C) declared payload exceeds 16384 bytes");
+    if (contentSize == 0)
+        return std::unexpected("invalid Misfin(C) payload length");
     return CHeader{recipient, contentSize};
 }
 
@@ -345,21 +350,24 @@ class Listener : public std::enable_shared_from_this<Listener>
         std::optional<Request> request;
         if (state->cHeader)
         {
-            if (buffer->readableBytes() > state->cHeader->contentSize)
-                return reply(state, 59, "Misfin(C) content exceeds declared length");
-            if (buffer->readableBytes() < state->cHeader->contentSize)
+            const auto bufferedSize = buffer->readableBytes();
+            const auto declaredSize = state->cHeader->contentSize;
+            if (bufferedSize > declaredSize)
+                return reply(state, 59, "Misfin(C) length mismatch (declared " +
+                    std::to_string(declaredSize) + " bytes, received at least " +
+                    std::to_string(bufferedSize) + " bytes)");
+            if (bufferedSize < declaredSize)
                 return;
-            std::string content{buffer->peek(), state->cHeader->contentSize};
-            buffer->retrieve(state->cHeader->contentSize);
-            bool bareCr = false;
+            std::string content{buffer->peek(), declaredSize};
+            buffer->retrieve(declaredSize);
             for (std::size_t index = 0; index < content.size(); ++index)
                 if (content[index] == '\r' &&
                     (index + 1 == content.size() || content[index + 1] != '\n'))
-                    bareCr = true;
-            if (bareCr || !isValidUtf8(content))
-                return reply(state, 59, "invalid Misfin(C) content");
+                    return reply(state, 59, "bare CR in Misfin(C) payload");
+            if (!isValidUtf8(content))
+                return reply(state, 59, "invalid UTF-8 in Misfin(C) payload");
             if (!Gemmail::parseC(content))
-                return reply(state, 59, "malformed Misfin(C) message");
+                return reply(state, 59, "malformed Misfin(C) Gemmail");
             request = Request{std::move(state->cHeader->recipient), std::move(content), MisfinVersion::C};
             state->cHeader.reset();
         }
@@ -381,7 +389,7 @@ class Listener : public std::enable_shared_from_this<Listener>
                     return reply(state, 59, "Misfin(C) header exceeds 1024 bytes");
                 const auto header = parseCHeader(line);
                 if (!header)
-                    return reply(state, 59, "bad Misfin(C) request");
+                    return reply(state, 59, header.error());
                 buffer->retrieveUntil(crlf + 2);
                 state->cHeader = *header;
                 return receive(connection, buffer);
